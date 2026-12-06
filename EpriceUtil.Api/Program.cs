@@ -2,8 +2,15 @@ using EpriceUtil.Api;
 using EpriceUtil.Api.Services;
 using Microsoft.AspNetCore.Http.Features;
 using Serilog;
+using SixLabors.ImageSharp;
+using SixLabors.ImageSharp.Memory;
 using System.Globalization;
 using System.Threading.RateLimiting;
+
+Configuration.Default.MemoryAllocator = MemoryAllocator.Create(new MemoryAllocatorOptions
+{
+    MaximumPoolSizeMegabytes = 32
+});
 
 var builder = WebApplication.CreateBuilder(args);
 

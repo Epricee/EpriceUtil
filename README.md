@@ -62,7 +62,7 @@ Usa o modelo U2Net. A sessão entra na memória só durante o recorte e é desca
 
 ## Concorrência
 
-`JobGateLimit` define quantos trabalhos pesados rodam ao mesmo tempo. O padrão é `1`. Captura, giro e remoção de fundo compartilham essa trava: a chamada seguinte espera a anterior terminar.
+`JobGateLimit` define quantos trabalhos pesados rodam ao mesmo tempo. O padrão é `1`. Captura, giro e remoção de fundo compartilham essa trava: a chamada seguinte espera a anterior terminar. Ao fim de cada trabalho o processo devolve a memória usada na imagem e no ONNX, para o site não ficar inchado até um restart.
 
 Para aceitar dois ao mesmo tempo, defina `JobGateLimit` como `2` e reinicie o processo. As duas chamadas passam a dividir a memória da máquina.
 

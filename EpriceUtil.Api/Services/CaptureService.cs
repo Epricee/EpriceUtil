@@ -28,7 +28,14 @@ public sealed class CaptureService
     {
         using (await _gate.EnterAsync(cancellationToken))
         {
-            return await CaptureCoreAsync(url, width, height, awaitSignal, type, cancellationToken);
+            try
+            {
+                return await CaptureCoreAsync(url, width, height, awaitSignal, type, cancellationToken);
+            }
+            finally
+            {
+                MemoryRelease.Collect();
+            }
         }
     }
 

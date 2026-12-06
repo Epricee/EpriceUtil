@@ -26,13 +26,21 @@ public sealed class RotateService
     {
         using (await _gate.EnterAsync(cancellationToken))
         {
-            using var buffer = new MemoryStream();
-            await input.CopyToAsync(buffer, cancellationToken);
-            return Rotate(buffer.ToArray(), fileName);
+            try
+            {
+                using var buffer = new MemoryStream();
+                await input.CopyToAsync(buffer, cancellationToken);
+                buffer.Position = 0;
+                return Rotate(buffer, fileName);
+            }
+            finally
+            {
+                MemoryRelease.Collect();
+            }
         }
     }
 
-    private byte[] Rotate(byte[] content, string fileName)
+    private byte[] Rotate(Stream content, string fileName)
     {
         try
         {
@@ -58,10 +66,9 @@ public sealed class RotateService
         }
     }
 
-    private byte[] ProcessStaticImage(byte[] content)
+    private byte[] ProcessStaticImage(Stream content)
     {
-        using var input = new MemoryStream(content);
-        using var image = Image.Load(input, out IImageFormat format);
+        using var image = Image.Load(content, out IImageFormat format);
         image.Mutate(x => x.Rotate(RotateMode.Rotate90));
 
         using var rotated = new MemoryStream();
@@ -69,14 +76,13 @@ public sealed class RotateService
         return rotated.ToArray();
     }
 
-    private byte[] ProcessGif(byte[] content)
+    private byte[] ProcessGif(Stream content)
     {
         GifLock.Wait();
         try
         {
             ConfigureGifCache();
-            using var input = new MemoryStream(content);
-            using var gif = new MagickImageCollection(input);
+            using var gif = new MagickImageCollection(content);
             foreach (var frame in gif)
                 frame.Rotate(90);
 

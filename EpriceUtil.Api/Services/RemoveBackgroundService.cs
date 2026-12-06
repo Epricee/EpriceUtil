@@ -36,12 +36,20 @@ public sealed class RemoveBackgroundService
     {
         using (await _gate.EnterAsync(cancellationToken))
         {
-            if (!await EnsureModelAsync(cancellationToken))
-                return null;
+            try
+            {
+                if (!await EnsureModelAsync(cancellationToken))
+                    return null;
 
-            using var buffer = new MemoryStream();
-            await input.CopyToAsync(buffer, cancellationToken);
-            return Remove(buffer.ToArray());
+                using var buffer = new MemoryStream();
+                await input.CopyToAsync(buffer, cancellationToken);
+                buffer.Position = 0;
+                return Remove(buffer);
+            }
+            finally
+            {
+                MemoryRelease.Collect();
+            }
         }
     }
 
@@ -59,27 +67,41 @@ public sealed class RemoveBackgroundService
             if (File.Exists(_modelPath))
                 File.Delete(_modelPath);
 
-            using var http = new HttpClient { Timeout = TimeSpan.FromMinutes(5) };
-            using var response = await http.GetAsync(_modelUrl, cancellationToken);
-            if (!response.IsSuccessStatusCode)
-            {
-                _logger.LogError("Download do U2Net respondeu {StatusCode}", (int)response.StatusCode);
-                return false;
-            }
-
-            var data = await response.Content.ReadAsByteArrayAsync(cancellationToken);
-            if (!IsOnnxPayload(data))
-            {
-                _logger.LogError("Download do U2Net inválido. Bytes: {Bytes}", data?.Length ?? 0);
-                return false;
-            }
-
             var temporary = _modelPath + ".download";
             try
             {
-                await File.WriteAllBytesAsync(temporary, data, cancellationToken);
+                using var http = new HttpClient { Timeout = TimeSpan.FromMinutes(5) };
+                using var response = await http.GetAsync(
+                    _modelUrl,
+                    HttpCompletionOption.ResponseHeadersRead,
+                    cancellationToken);
+                if (!response.IsSuccessStatusCode)
+                {
+                    _logger.LogError("Download do U2Net respondeu {StatusCode}", (int)response.StatusCode);
+                    return false;
+                }
+
+                await using (var network = await response.Content.ReadAsStreamAsync(cancellationToken))
+                await using (var file = new FileStream(
+                    temporary,
+                    FileMode.Create,
+                    FileAccess.Write,
+                    FileShare.None,
+                    81920,
+                    FileOptions.Asynchronous))
+                {
+                    await network.CopyToAsync(file, cancellationToken);
+                }
+
+                if (!IsOnnxFile(temporary))
+                {
+                    var length = File.Exists(temporary) ? new FileInfo(temporary).Length : 0;
+                    _logger.LogError("Download do U2Net inválido. Bytes: {Bytes}", length);
+                    return false;
+                }
+
                 File.Move(temporary, _modelPath, true);
-                _logger.LogInformation("Modelo U2Net baixado. Bytes: {Bytes}", data.Length);
+                _logger.LogInformation("Modelo U2Net baixado. Bytes: {Bytes}", new FileInfo(_modelPath).Length);
                 return true;
             }
             finally
@@ -99,10 +121,9 @@ public sealed class RemoveBackgroundService
         }
     }
 
-    private byte[] Remove(byte[] content)
+    private byte[] Remove(Stream content)
     {
         InferenceSession session = null;
-        var sessionReady = false;
         try
         {
             _logger.LogInformation("Removendo fundo. Bytes: {Bytes}", content.Length);
@@ -113,10 +134,8 @@ public sealed class RemoveBackgroundService
                 EnableMemoryPattern = false
             };
             session = new InferenceSession(_modelPath, options);
-            sessionReady = true;
 
-            using var input = new MemoryStream(content);
-            using var image = Image.Load<Rgba32>(input);
+            using var image = Image.Load<Rgba32>(content);
 
             var originalWidth = image.Width;
             var originalHeight = image.Height;
@@ -128,8 +147,7 @@ public sealed class RemoveBackgroundService
                 Mode = ResizeMode.Stretch
             }));
 
-            var inputData = new float[target * target * 3];
-            var i = 0;
+            var tensor = new DenseTensor<float>(new[] { 1, 3, target, target });
             image.ProcessPixelRows(accessor =>
             {
                 for (var y = 0; y < accessor.Height; y++)
@@ -137,23 +155,16 @@ public sealed class RemoveBackgroundService
                     var row = accessor.GetRowSpan(y);
                     for (var x = 0; x < row.Length; x++)
                     {
-                        inputData[i++] = row[x].R / 255f;
-                        inputData[i++] = row[x].G / 255f;
-                        inputData[i++] = row[x].B / 255f;
+                        tensor[0, 0, y, x] = row[x].R / 255f;
+                        tensor[0, 1, y, x] = row[x].G / 255f;
+                        tensor[0, 2, y, x] = row[x].B / 255f;
                     }
                 }
             });
 
-            var tensor = new DenseTensor<float>(new[] { 1, 3, target, target });
-            for (var c = 0; c < 3; c++)
-                for (var y = 0; y < target; y++)
-                    for (var x = 0; x < target; x++)
-                        tensor[0, c, y, x] = inputData[(y * target + x) * 3 + c];
-
             var inputName = session.InputMetadata.Keys.First();
-            var inputs = new List<NamedOnnxValue> { NamedOnnxValue.CreateFromTensor(inputName, tensor) };
-
-            using var results = session.Run(inputs);
+            var inputValue = NamedOnnxValue.CreateFromTensor(inputName, tensor);
+            using var results = session.Run(new[] { inputValue });
             var outputName = session.OutputMetadata.Keys.First();
             var mask = results.First(x => x.Name == outputName).AsEnumerable<float>().ToArray();
 
@@ -163,7 +174,7 @@ public sealed class RemoveBackgroundService
                 mask[j] = (mask[j] - min) / (max - min);
 
             using var resultImage = new Image<Rgba32>(target, target);
-            i = 0;
+            var i = 0;
 
             image.DangerousTryGetSinglePixelMemory(out var srcMemory);
             resultImage.DangerousTryGetSinglePixelMemory(out var dstMemory);
@@ -196,8 +207,6 @@ public sealed class RemoveBackgroundService
         catch (Exception ex)
         {
             _logger.LogError(ex, "Falha ao remover o fundo");
-            if (!sessionReady)
-                TryDeleteModel();
             return null;
         }
         finally
@@ -211,24 +220,14 @@ public sealed class RemoveBackgroundService
         return File.Exists(_modelPath) && new FileInfo(_modelPath).Length >= MinimumModelBytes;
     }
 
-    private static bool IsOnnxPayload(byte[] data)
+    private static bool IsOnnxFile(string path)
     {
-        if (data == null || data.Length < MinimumModelBytes)
+        var info = new FileInfo(path);
+        if (!info.Exists || info.Length < MinimumModelBytes)
             return false;
 
-        return data[0] != (byte)'<' && data[0] != (byte)'{';
-    }
-
-    private void TryDeleteModel()
-    {
-        try
-        {
-            if (File.Exists(_modelPath))
-                File.Delete(_modelPath);
-        }
-        catch (Exception ex)
-        {
-            _logger.LogWarning(ex, "Não foi possível apagar o modelo U2Net inválido");
-        }
+        using var stream = File.OpenRead(path);
+        var first = stream.ReadByte();
+        return first != '<' && first != '{';
     }
 }
