@@ -16,7 +16,7 @@ concurrency:
 env:
   PROJECT_PATH: ./EpriceUtil.Api/EpriceUtil.Api.csproj
   DOTNET_VERSION: 10.0.x
-  AZURE_WEBAPP: eprice-serviceapp-util
+  AZURE_WEBAPP: eprice-serviceapp-utilities
 
 jobs:
   deploy:
